@@ -1,0 +1,898 @@
+###############################################################################
+# SkyAir Heat Manager Dashboard — v5.0.2 FINAL
+#
+# Lovelace View for Home Assistant
+# Integrates with skyair_heat_manager_v5_0_2.yaml package
+#
+# Features:
+# - Quick scenes and actions
+# - Real-time status and conditions
+# - Daikin sensor spike monitoring (v5.0.0)
+# - Manual Daikin change detection and notification (v5.0.2)
+# - Fan control and ROC diagnostics
+# - Sync and offset controls
+# - History graphs and logs
+# - Conditional diagnostic mode
+# - Parameter guide and version history
+#
+# Date: 2025-11-30
+# Author: yaletownguy + GitHub Copilot
+###############################################################################
+
+title: SkyAir Heat
+views:
+  - title: "SkyAir Heat"
+    path: skyair_heat
+    icon: mdi:fire
+    badges: []
+    cards:
+      # SECTION 1: QUICK SCENES
+      - type: horizontal-stack
+        cards:
+          - type: button
+            name: Winter Morning
+            icon: mdi:weather-sunny
+            tap_action:
+              action: call-service
+              service: scene.turn_on
+              service_data:
+                entity_id: scene.winter_morning
+          - type: button
+            name: Watch TV
+            icon: mdi:television
+            tap_action:
+              action: call-service
+              service: scene.turn_on
+              service_data:
+                entity_id: scene.watch_tv
+          - type: button
+            name: Bed & Off
+            icon: mdi:bed
+            tap_action:
+              action: call-service
+              service: scene.turn_on
+              service_data:
+                entity_id: scene.in_bed_and_all_off
+
+      # SECTION 2: QUICK ACTIONS
+      - type: horizontal-stack
+        cards:
+          - type: button
+            name: "🔄 Reset Fan Timer"
+            icon: mdi:timer-refresh
+            tap_action:
+              action: call-service
+              service: script.skyair_reset_fan_timer
+              confirmation:
+                text: "Reset fan change timer?  This allows immediate fan changes."
+          - type: button
+            name: "📊 Force ROC Capture"
+            icon: mdi:chart-line-variant
+            tap_action:
+              action: call-service
+              service: script.skyair_force_roc_capture
+              confirmation:
+                text: "Force ROC capture if steady-state conditions met?"
+          - type: button
+            name: "🐛 Toggle Diagnostic"
+            icon: mdi:bug
+            tap_action:
+              action: call-service
+              service: input_boolean.toggle
+              service_data:
+                entity_id: input_boolean.skyair_diagnostic_mode
+
+      # SECTION 3: SYSTEM HEALTH ALERT (conditional) - FIXED: Template matches config
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: sensor.skyair_system_health
+            state_not: "✅ Healthy"
+        card:
+          type: markdown
+          content: >
+            ### ⚠️ System Health Issues
+
+            **Issues Detected:**
+
+            {{ (state_attr('sensor.skyair_system_health', 'issues') or []) | join(', ') }}
+
+            **Action Required:**
+
+            - If "ROC Unavailable" → Wait 10 minutes after restart for sensor warmup
+            - If "Fan Timestamp Missing" → Press "Reset Fan Timer" button above
+            - Check Master Controls section below for other issues
+
+      # SECTION 4: AUTOMATION STATUS BANNER
+      - type: entities
+        title: "🤖 Automation Status"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_system_health
+            name: "System Health"
+          - entity: sensor.skyair_automation_status
+            name: "System Status"
+          - entity: sensor.skyair_sync_status
+            name: "Sync Status"
+          - entity: sensor.skyair_fan_sync_status
+            name: "Fan Sync Status"
+
+      # SECTION 5: CURRENT CONDITIONS
+      - type: entities
+        title: "🌡️ Current Conditions"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_average_indoor_temperature
+            name: "Avg Indoor"
+          - entity: sensor.under_fireplace_temperature
+            name: "Under Fireplace (Ecobee)"
+          - entity: sensor.kitchen_temperature
+            name: "Kitchen (Ecobee)"
+          - entity: sensor.supply_vent_in_mudroom_temperature
+            name: "Supply Vent"
+          - entity: sensor.skyair_outside_temperature_fallback
+            name: "Outside"
+          - type: divider
+          - entity: sensor.skyair_ecobee_target_c
+            name: "Ecobee Target"
+          - entity: sensor.skyair_daikin_target_c
+            name: "Daikin Target"
+          - entity: sensor.skyair_average_delta_c
+            name: "ΔT (Target - Avg)"
+          - entity: sensor.skyair_sync_gap_degc
+            name: "Sync Gap"
+
+      # SECTION 6: DAIKIN SENSOR MONITORING (v5.0.0 NEW) - FIXED: Attribute names match config
+      - type: entities
+        title: "🌡️ Daikin Sensor Monitoring"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_temperature
+            name: "Daikin Raw Reading"
+          - entity: sensor.skyair_daikin_temp_filtered
+            name: "Daikin Filtered Reading"
+            secondary_info: last-changed
+          - type: attribute
+            entity: sensor.skyair_daikin_temp_filtered
+            attribute: friendly_status
+            name: "↳ Status"
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: sensor.skyair_daikin_temp_filtered
+                attribute: spike_status
+                state: "🚨 SPIKING NOW"
+            row:
+              type: attribute
+              entity: sensor.skyair_daikin_temp_filtered
+              attribute: raw_reading
+              name: "↳ Raw Reading (Spiked!)"
+              icon: mdi:alert
+          - type: attribute
+            entity: sensor.skyair_daikin_temp_filtered
+            attribute: last_spike_timestamp
+            name: "↳ Last Spike"
+
+      # SECTION 7: FAN CONTROL STATUS
+      - type: entities
+        title: "💨 Fan Control"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_fan_mode
+            name: "Current Fan"
+          - entity: input_select.skyair_desired_fan
+            name: "Desired Fan"
+          - entity: sensor.skyair_minutes_since_last_fan_change
+            name: "Minutes on Current"
+          - type: divider
+          - entity: sensor.skyair_ambient_roc_c_per_min
+            name: "Current ROC"
+          - entity: sensor.skyair_roc_state
+            name: "ROC State"
+          - entity: sensor.skyair_heating_state
+            name: "Heating State"
+          - type: divider
+          - entity: input_text.skyair_last_fan_decision
+            name: "Last Decision"
+
+      # SECTION 8: MASTER CONTROLS
+      - type: entities
+        title: "⚙️ Master Controls"
+        show_header_toggle: false
+        entities:
+          - entity: input_boolean.skyair_fan_manager_enabled
+            name: "🔥 Fan Manager ON/OFF"
+          - entity: input_boolean.skyair_setpoint_sync_enabled
+            name: "🔄 Setpoint Sync ON/OFF"
+          - entity: input_boolean.skyair_roc_logic_enabled
+            name: "📈 ROC Logic ON/OFF"
+          - entity: input_boolean.skyair_offset_enabled
+            name: "🎯 Offset Control ON/OFF"
+          - type: divider
+          - entity: input_boolean.skyair_manual_fan_override
+            name: "⛔ Manual Fan Hold"
+          - entity: input_boolean.skyair_manual_setpoint_override
+            name: "⛔ Manual Setpoint Hold"
+          - entity: input_boolean.skyair_diagnostic_mode
+            name: "🐛 Diagnostic Mode"
+
+      # SECTION 9: OFFSET CONTROL (v2.5.3 style - detailed)
+      - type: entities
+        title: "🎯 Offset Control (Optional)"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_offset_status
+            name: "Status"
+          - type: attribute
+            entity: sensor.skyair_offset_status
+            attribute: description
+            name: "↳ Details"
+          - type: divider
+          - entity: input_boolean.skyair_offset_enabled
+            name: "Enable Offset"
+          - entity: sensor.skyair_average_indoor_temperature
+            name: "📊 Avg Indoor"
+          - entity: sensor.skyair_ecobee_target_c
+            name: "🎯 Ecobee Target"
+          - entity: sensor.skyair_daikin_target_c
+            name: "🔧 Daikin Target (with offset)"
+          - type: attribute
+            entity: sensor.skyair_offset_status
+            attribute: offset_applied
+            name: "↳ Current Offset"
+          - type: divider
+          - entity: input_number.skyair_offset_check_interval
+            name: "🕐 Check Interval"
+          - entity: input_number.skyair_offset_threshold
+            name: "📊 Offset Threshold"
+          - entity: input_number.skyair_offset_amount
+            name: "⚖️ Offset Amount"
+          - type: divider
+          - entity: input_datetime.skyair_last_setpoint_write
+            name: "🕐 Last Write"
+          - type: attribute
+            entity: sensor.skyair_offset_status
+            attribute: next_check
+            name: "⏭️ Next Check"
+          - type: attribute
+            entity: sensor.skyair_offset_status
+            attribute: minutes_until_next
+            name: "⏱️ Minutes Until Next"
+
+      # SECTION 10: ECOBEE ↔ DAIKIN SYNC (v2.5.3 - restored)
+      - type: entities
+        title: "🔄 Ecobee ↔ Daikin Sync"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_ecobee_target_c
+            name: "Ecobee Target"
+          - entity: sensor.skyair_daikin_target_c
+            name: "Daikin Target"
+          - entity: sensor.skyair_sync_gap_degc
+            name: "Gap (Eco - Dai)"
+          - type: divider
+          - entity: input_number.skyair_sync_min_change_c
+            name: "Sync Min Change"
+          - type: divider
+          - entity: input_text.skyair_sync_debug
+            name: "Sync Debug Log"
+
+      # SECTION 11: SAFE DROP LOGIC
+      - type: entities
+        title: "✅ Safe Drop Logic"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_roc_safe_to_drop
+            name: "Safe to Drop?"
+          - type: attribute
+            entity: sensor.skyair_roc_safe_to_drop
+            attribute: description
+            name: "↳ Status"
+          - type: divider
+          - entity: input_number.skyair_roc_safe_drop_threshold
+            name: "Safe Drop ROC Threshold"
+          - entity: input_number.skyair_roc_safe_drop_min_dt
+            name: "Very Close ΔT Threshold"
+          - type: divider
+          - entity: input_number.skyair_low_off_heat
+            name: "LOW off ΔT"
+
+      # SECTION 12: PANIC LOGIC
+      - type: entities
+        title: "🚨 ROC Panic Logic"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_roc_panic_conditions
+            name: "Panic Status"
+          - type: attribute
+            entity: sensor.skyair_roc_panic_conditions
+            attribute: supply_ok
+            name: "↳ Supply Temp"
+          - type: attribute
+            entity: sensor.skyair_roc_panic_conditions
+            attribute: roc_dropping
+            name: "↳ ROC Dropping"
+          - type: attribute
+            entity: sensor.skyair_roc_panic_conditions
+            attribute: dt_high_enough
+            name: "↳ ΔT High Enough"
+          - type: attribute
+            entity: sensor.skyair_roc_panic_conditions
+            attribute: dwell_elapsed
+            name: "↳ Dwell Elapsed"
+          - type: attribute
+            entity: sensor.skyair_roc_panic_conditions
+            attribute: can_escalate
+            name: "↳ Can Escalate"
+          - type: divider
+          - entity: input_number.skyair_roc_panic_threshold
+            name: "Panic ROC Threshold"
+          - entity: input_number.skyair_roc_panic_duration
+            name: "Panic Duration"
+          - entity: input_number.skyair_roc_panic_min_dt
+            name: "Panic Min ΔT"
+          - entity: input_number.skyair_supply_temp_heating_min
+            name: "Supply Temp Min"
+
+      # SECTION 13: FAN SPEED THRESHOLDS
+      - type: entities
+        title: "⚙️ Fan Speed Thresholds"
+        show_header_toggle: false
+        entities:
+          - entity: input_number.skyair_low_off_heat
+            name: "LOW off ΔT"
+          - entity: input_number.skyair_med_on_heat
+            name: "MEDIUM on ΔT"
+          - entity: input_number.skyair_high_on_heat
+            name: "HIGH on ΔT"
+          - entity: input_number.skyair_fan_dwell_minutes
+            name: "Fan Dwell Time"
+
+      # SECTION 14: CHANGE LOGS
+      - type: markdown
+        title: "📝 Fan Change Log"
+        content: |
+          ```
+          {{ states('input_text.skyair_fan_change_log') }}
+          ```
+
+      - type: markdown
+        title: "📝 Setpoint Change Log"
+        content: |
+          ```
+          {{ states('input_text.skyair_setpoint_change_log') }}
+          ```
+
+      # SECTION 15: ROC PERFORMANCE BY FAN SPEED
+      - type: entities
+        title: "📊 ROC Performance by Fan Speed"
+        show_header_toggle: false
+        entities:
+          - entity: sensor.skyair_roc_performance_low
+            name: "Low Fan ROC"
+          - type: attribute
+            entity: sensor.skyair_roc_performance_low
+            attribute: captured_at
+            name: "↳ Captured At"
+          - type: attribute
+            entity: sensor.skyair_roc_performance_low
+            attribute: fan_duration_minutes
+            name: "↳ Duration on LOW"
+            suffix: " min"
+          - type: divider
+          - entity: sensor.skyair_roc_performance_medium
+            name: "Medium Fan ROC"
+          - type: attribute
+            entity: sensor.skyair_roc_performance_medium
+            attribute: captured_at
+            name: "↳ Captured At"
+          - type: attribute
+            entity: sensor.skyair_roc_performance_medium
+            attribute: fan_duration_minutes
+            name: "↳ Duration on MEDIUM"
+            suffix: " min"
+          - type: divider
+          - entity: sensor.skyair_roc_performance_high
+            name: "High Fan ROC"
+          - type: attribute
+            entity: sensor.skyair_roc_performance_high
+            attribute: captured_at
+            name: "↳ Captured At"
+          - type: attribute
+            entity: sensor.skyair_roc_performance_high
+            attribute: fan_duration_minutes
+            name: "↳ Duration on HIGH"
+            suffix: " min"
+
+      # SECTION 16: HISTORY GRAPHS
+      - type: history-graph
+        title: "📈 Temperature Trends (6 hours)"
+        hours_to_show: 6
+        refresh_interval: 60
+        entities:
+          - entity: sensor.skyair_ecobee_target_c
+            name: "Ecobee Target"
+          - entity: sensor.skyair_daikin_target_c
+            name: "Daikin Target"
+          - entity: sensor.skyair_average_indoor_temperature
+            name: "Avg Indoor"
+          - entity: sensor.supply_vent_in_mudroom_temperature
+            name: "Supply Vent"
+          - entity: sensor.skyair_daikin_temp_filtered
+            name: "Daikin Internal (Filtered)"
+
+      - type: history-graph
+        title: "📊 ROC History (6 hours)"
+        hours_to_show: 6
+        refresh_interval: 60
+        entities:
+          - entity: sensor.skyair_ambient_roc_c_per_min
+            name: "Current ROC"
+          - entity: sensor.skyair_roc_performance_low
+            name: "LOW ROC"
+          - entity: sensor.skyair_roc_performance_medium
+            name: "MEDIUM ROC"
+          - entity: sensor.skyair_roc_performance_high
+            name: "HIGH ROC"
+
+      - type: history-graph
+        title: "🌀 Fan Mode History (6 hours)"
+        hours_to_show: 6
+        refresh_interval: 60
+        entities:
+          - entity: sensor.skyair_fan_mode
+            name: "Fan Mode"
+
+      # CONDITIONAL: ADVANCED ROC DIAGNOSTICS (v4.0.4 - ONLY SHOWS IF DIAGNOSTIC MODE ON)
+      - type: conditional
+        conditions:
+          - condition: state
+            entity: input_boolean.skyair_diagnostic_mode
+            state: "on"
+        card:
+          type: vertical-stack
+          cards:
+            # SUB-SECTION: ROC CAPTURE CONTEXT
+            - type: entities
+              title: "🔍 ROC Capture Context"
+              show_header_toggle: false
+              entities:
+                - entity: sensor.skyair_roc_capture_context
+                  name: "Current Context"
+                - type: attribute
+                  entity: sensor.skyair_roc_capture_context
+                  attribute: description
+                  name: "↳ Description"
+                - type: divider
+                - entity: binary_sensor.skyair_cold_start
+                  name: "Cold Start Detected"
+                - type: attribute
+                  entity: binary_sensor.skyair_cold_start
+                  attribute: description
+                  name: "↳ Status"
+
+            # SUB-SECTION: ENHANCED ROC PERFORMANCE WITH STEADY-STATE
+            - type: entities
+              title: "📊 Enhanced ROC Performance (Raw & Steady-State)"
+              show_header_toggle: false
+              entities:
+                - type: section
+                  label: "Raw ROC (All Conditions)"
+                - entity: sensor.skyair_roc_performance_low
+                  name: "Low Fan ROC (Raw)"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_low
+                  attribute: captured_at
+                  name: "↳ Captured At"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_low
+                  attribute: capture_context
+                  name: "↳ Context"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_low
+                  attribute: supply_temp_at_capture
+                  name: "↳ Supply Temp"
+                  suffix: "°C"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_low
+                  attribute: fan_duration_minutes
+                  name: "↳ Duration on LOW"
+                  suffix: " min"
+
+                - type: divider
+
+                - type: section
+                  label: "Steady-State ROC (Filtered)"
+                - entity: sensor.skyair_steady_state_roc_low
+                  name: "Low Fan ROC (Steady-State)"
+                - type: attribute
+                  entity: sensor.skyair_steady_state_roc_low
+                  attribute: roc_per_hour
+                  name: "↳ Per Hour"
+                - type: attribute
+                  entity: sensor.skyair_steady_state_roc_low
+                  attribute: why_invalid
+                  name: "↳ Status"
+
+                - type: divider
+
+                - entity: sensor.skyair_roc_performance_medium
+                  name: "Medium Fan ROC (Raw)"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_medium
+                  attribute: captured_at
+                  name: "↳ Captured At"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_medium
+                  attribute: capture_context
+                  name: "↳ Context"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_medium
+                  attribute: fan_duration_minutes
+                  name: "↳ Duration on MEDIUM"
+                  suffix: " min"
+
+                - type: divider
+
+                - entity: sensor.skyair_steady_state_roc_medium
+                  name: "Medium Fan ROC (Steady-State)"
+                - type: attribute
+                  entity: sensor.skyair_steady_state_roc_medium
+                  attribute: roc_per_hour
+                  name: "↳ Per Hour"
+                - type: attribute
+                  entity: sensor.skyair_steady_state_roc_medium
+                  attribute: why_invalid
+                  name: "↳ Status"
+
+                - type: divider
+
+                - entity: sensor.skyair_roc_performance_high
+                  name: "High Fan ROC (Raw)"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_high
+                  attribute: captured_at
+                  name: "↳ Captured At"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_high
+                  attribute: capture_context
+                  name: "↳ Context"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_high
+                  attribute: fan_duration_minutes
+                  name: "↳ Duration on HIGH"
+                  suffix: " min"
+
+                - type: divider
+
+                - entity: sensor.skyair_steady_state_roc_high
+                  name: "High Fan ROC (Steady-State)"
+                - type: attribute
+                  entity: sensor.skyair_steady_state_roc_high
+                  attribute: roc_per_hour
+                  name: "↳ Per Hour"
+                - type: attribute
+                  entity: sensor.skyair_steady_state_roc_high
+                  attribute: why_invalid
+                  name: "↳ Status"
+
+            # SUB-SECTION: ROC PERFORMANCE SUMMARY
+            - type: entities
+              title: "📈 ROC Performance Summary & Recommendations"
+              show_header_toggle: false
+              entities:
+                - entity: sensor.skyair_roc_performance_summary
+                  name: "Data Status"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_summary
+                  attribute: dt_bucket_analysis
+                  name: "↳ ΔT Bucket Analysis"
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_summary
+                  attribute: low_efficiency_vs_medium
+                  name: "↳ LOW Efficiency vs MEDIUM"
+                - type: divider
+                - type: attribute
+                  entity: sensor.skyair_roc_performance_summary
+                  attribute: recommendation
+                  name: "💡 Recommendation"
+
+            # SUB-SECTION: ROC CAPTURE HISTORY
+            - type: markdown
+              title: "📜 ROC Capture History (Last 5)"
+              content: |
+                ```
+                {{ states('input_text.skyair_roc_capture_history') }}
+                ```
+
+      # SECTION 17: PARAMETER GUIDE
+      - type: markdown
+        content: |
+          ---
+          ## 📖 v5.0.2 FINAL Parameter Guide
+
+          ### 🎯 Philosophy: HA-Only Sync + LOW-Biased Fans + ROC Context
+          - **Goal:** HA syncs Ecobee → Daikin with retry logic, efficient fan management
+          - **BRC as master:** Local authority, HA keeps Daikin aligned with Ecobee
+          - **Sync:** Ecobee changes, HA startup, Daikin manual change detection, and periodic checks
+          - **Fan manager:** Run LOW fan whenever possible (efficiency/quiet/long outdoor runs)
+          - **ROC tracking:** Distinguish cold-start vs steady-state; bucket by ΔT for tuning
+          - **Drop aggressively:** When heating adequately (ROC check)
+          - **Escalate reluctantly:** Only when truly needed
+
+          ---
+
+          ### 🆕 What's New in v5.0.2
+
+          **ADDED:**
+          - ✅ HA startup trigger with 30s delay for sync after restart
+          - ✅ Daikin change trigger with 5s delay to detect manual overrides
+          - ✅ Mobile notification automation for manual Daikin changes
+          - ✅ Trigger logging in sync debug for better diagnostics
+
+          **FIXED:**
+          - ✅ Variable scope in Setpoint Change Log (moved outside if block)
+          - ✅ 'dt' undefined error in ROC Capture Context description attribute
+          - ✅ Extra spaces in YAML values throughout the file
+
+          ---
+
+          ### 🆕 What's New in v5.0.1
+
+          **ADDED:**
+          - ✅ Periodic sync check every 15 minutes
+          - ✅ Multiple retry logic (3 attempts with backoff)
+          - ✅ Human-readable "time since last spike" display
+          - ✅ Condition to only sync when gap ≥ 0.5°C
+
+          **IMPROVED:**
+          - ✅ Spike filter display with better time formatting
+          - ✅ Sync status shows retry attempts
+
+          ---
+
+          ### 🆕 What's New in v5.0.0
+
+          **SIMPLIFIED:**
+          - ✅ No F/C conversion (pure Celsius)
+          - ✅ No cloud sync dependencies
+          - ✅ No hold release (not using Ecobee cloud link)
+          - ✅ Simple sync: Ecobee changes → write → verify → retry
+
+          **ADDED:**
+          - ✅ Daikin sensor spike filter (>3°C gap = spike)
+          - ✅ "Currently spiked" display status with smoothing
+          - ✅ Retry logic for failed writes
+          - ✅ Sync debug logging (from v2.5.3)
+          - ✅ Detailed offset status (from v2.5.3)
+
+          **KEPT:**
+          - ✅ All v4.0.4 ROC improvements (context, steady-state filtering)
+          - ✅ LOW-biased fan logic
+          - ✅ Offset option (disabled by default)
+          - ✅ System health monitoring
+
+          ---
+
+          ### 🌡️ Daikin Sensor Spike Filter (v5.0.0)
+
+          **Purpose:** Detect and smooth out Daikin internal sensor spikes
+
+          **How it works:**
+          1. Compare Daikin raw reading to avg indoor
+          2. If gap >3°C → spike detected
+          3. Display smoothed value (previous valid reading)
+          4. Show status: "🚨 CURRENTLY SPIKED" or "✅ Normal"
+
+          **Dashboard shows:**
+          - Raw reading (always visible)
+          - Filtered value (smoothed during spikes)
+          - Last spike time
+          - Real-time status
+
+          ---
+
+          ### 🔄 Sync Logic (v5.0.2)
+
+          **Triggers:**
+          1. Ecobee target changes (10s delay for settling)
+          2. Periodic check every 15 minutes
+          3. HA startup (30s delay for sensors to initialize)
+          4. Daikin setpoint changes (5s delay to detect manual overrides)
+
+          **Process:**
+          1. Compare Ecobee vs Daikin
+          2. If gap ≥ 0.5°C → attempt sync
+          3. Write immediately with up to 3 retries
+          4. Wait 30s between attempts with backoff
+          5. Log trigger source and result
+
+          **Log shows:**
+          - `Sync: Eco=21.5°C, Dai=20.5→21.5°C (attempt 1, trigger: ecobee_change)`
+          - `❌ FAILED: All 3 attempts failed`
+
+          **Debug log shows:** Trigger source, attempt details for troubleshooting
+
+          ---
+
+          ### 📱 Manual Daikin Change Notification (v5.0.2 NEW)
+
+          **Purpose:** Alert when someone manually changes Daikin setpoint
+
+          **How it works:**
+          1. Detect Daikin setpoint change (5s debounce)
+          2. Check if it creates a gap vs Ecobee target
+          3. Send mobile notification with old/new values
+          4. Sync will auto-correct in next 15-min check
+
+          **Notification shows:**
+          - "Daikin: 21.5→22.0°C (Ecobee: 21.5°C). Sync will correct in 15 min."
+
+          ---
+
+          ### 🎯 Offset Control (Optional, Disabled by Default)
+
+          **Purpose:** Bump Daikin setpoint when house avg is cold
+
+          **How it works:**
+          1. Check every 5 min (but only write every 30 min)
+          2. If avg < (Ecobee target - threshold) → apply offset
+          3. Set Daikin = Ecobee + offset amount
+          4. Log offset applied
+
+          **Parameters:**
+          - **Threshold:** 0.5°C below target triggers offset
+          - **Amount:** +0.5°C bump to Daikin
+          - **Interval:** 30 min between checks
+
+          **Dashboard shows:**
+          - Current offset applied
+          - Next check time
+          - Minutes until next check
+          - Description of why offset is/isn't applied
+
+          **When to enable:**
+          - After 1 week of ROC data collection
+          - If avg indoor consistently runs cold vs Ecobee target
+          - If BRC as master causes drift
+
+          ---
+
+          ### 🎯 Current Settings (v5.0.0 FINAL)
+
+          **Fan Thresholds:**
+          - LOW off: 0.5°C (conservative - only drop when very close)
+          - MEDIUM on: 1.0°C (jump sooner than v2.5.3)
+          - HIGH on: 1.6°C (unchanged)
+          - Dwell: 40 min (slightly faster response)
+
+          **ROC Logic:**
+          - Safe Drop: 0.008°C/min (require good heating before drop)
+          - Panic: -0.005°C/min for 30 min (more tolerant)
+          - Supply Min: 30°C (ensure actively heating)
+
+          **Sync:**
+          - Min Change: 0.5°C (from v2.5.3)
+          - Retry delay: 60s
+          - Debug logging: enabled
+
+          **Offset (Disabled by Default):**
+          - Threshold: 0.5°C below target
+          - Amount: +0.5°C bump
+          - Interval: 30 min checks
+          - **Enable later if avg runs cold**
+
+          ---
+
+          ### 🔧 Tuning After Week 1
+
+          **Monitor:**
+          1. Daikin sensor spikes (frequency/pattern in dashboard)
+          2. Sync reliability (check sync debug log for retries)
+          3. ROC steady-state captures (LOW vs MEDIUM in diagnostic mode)
+          4. Avg temp vs Ecobee target (offset needed?)
+
+          **Adjust:**
+          - If LOW struggles (negative steady-state ROC) → raise MEDIUM threshold to 0.8°C
+          - If spikes frequent → investigate BRC master setting or Airzone connection
+          - If avg runs cold → enable offset with 0.5°C threshold
+          - If sync retries frequent → increase settling delay from 10s to 30s
+
+          ---
+
+          ### 📊 ROC Analysis (Use Diagnostic Mode)
+
+          **Enable:** Toggle "Diagnostic Mode" in Master Controls
+          **Shows:**
+          - Raw ROC (all captures with context)
+          - Steady-State ROC (filtered for valid conditions)
+          - Context (cold start, thermal lag, high demand, steady)
+          - Recommendations based on ΔT buckets
+          - Efficiency comparison (LOW vs MEDIUM)
+
+          **Wait 48-72 hours for valid steady-state data before tuning**
+
+          ---
+
+          ### ⚠️ Troubleshooting
+
+          **Daikin sensor stuck at one value:**
+          - Check Daikin Sensor Monitoring section
+          - Power cycle Daikin/BRC
+          - Reload Airzone integration
+          - **Note:** Doesn't affect automation (uses 4 other sensors)
+
+          **Sync retries in debug log:**
+          - Check Airzone connection stability
+          - Check BRC is master (not slave)
+          - Increase settling delay if Ecobee slow to update
+
+          **ROC always "Unknown":**
+          - Wait 10 min after HA restart (sensor warmup)
+          - Check statistics/derivative sensors enabled
+          - Verify `sensor.skyair_ambient_c_filtered` exists
+
+          **Spikes not filtered:**
+          - Verify avg indoor sensor available
+          - Check spike threshold (3°C default in code)
+          - Look at "gap" attribute in Daikin sensor
+
+          **Offset applying when not needed:**
+          - Check "description" attribute in Offset Status
+          - Verify avg indoor is actually cold
+          - Increase threshold to 0.7°C
+
+          ---
+
+          ### 📊 Average Indoor Calculation
+
+          **Sensors Used (4 total, min 2 required):**
+          - Under Fireplace (Ecobee) ✓
+          - Kitchen (Ecobee) ✓
+          - Living Room (Sinope TH1124ZB) ✓
+          - Dining Room (Sinope TH1123ZB) ✓
+
+          **NOT included:**
+          - Daikin internal sensor (flaky, used for display only)
+
+          **Calculation:**
+          - Simple average of available sensors
+          - Requires minimum 2 sensors online
+          - If <2 available → state = "unavailable"
+
+          ---
+
+          **📅 Version History:**
+          - v5.0.2 FINAL (2025-11-30): HA startup trigger, Daikin change detection, mobile notifications, template fixes
+          - v5.0.1 (2025-11-30): Periodic sync check, multiple retry logic, improved spike display
+          - v5.0.0 FINAL (2025-11-29): Complete merge of v2.5.3 sync + v4.0.4 ROC + spike filter
+          - v4.0.4 (2025-11-27): F/C conversion fix, sync tolerance adjust, hold release fix
+          - v4.0.3 (2025-11-27): ROC context, steady-state filtering, ΔT bucketing
+          - v2.5.3 (2025-11-24): LOW-biased with offset, HA-only sync
+
+          ---
+
+          ### 🎉 v5.0.2 FINAL Benefits
+
+          **Smarter Control:**
+          - ✅ Ecobee → Daikin sync with multiple triggers (startup, periodic, change detection)
+          - ✅ Context-aware ROC filtering (ignore transients)
+          - ✅ ΔT bucketing for mild climates
+          - ✅ Spike detection and smoothing
+
+          **Better Visibility:**
+          - ✅ Trigger logging in sync debug
+          - ✅ Mobile notifications for manual changes
+          - ✅ Detailed offset status
+          - ✅ ROC capture history
+          - ✅ System health monitoring
+
+          **Flexible Options:**
+          - ✅ Offset disabled by default (enable if needed)
+          - ✅ Diagnostic mode for deep analysis
+          - ✅ Manual overrides available
+          - ✅ All parameters tunable
+
+          ---
+
+          **Ready to deploy! ** 🚀

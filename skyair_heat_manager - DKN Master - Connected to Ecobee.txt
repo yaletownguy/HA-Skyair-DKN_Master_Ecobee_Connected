@@ -1,0 +1,1315 @@
+###############################################################################
+# SkyAir Heat Manager Package — v4.0.4
+#
+# CHANGELOG FROM v4.0.3:
+# - CRITICAL FIX: Added Fahrenheit-to-Celsius conversion for Daikin sensors
+# - FIXED: Cloud sync now compares apples-to-apples (both in Celsius)
+# - FIXED: ΔT calculation now uses converted Daikin target
+# - ADJUSTED: Cloud sync tolerance to 0.6°C (accounts for F/C rounding)
+# - FIXED: Hold release automation triggers on Ecobee target changes (not preset_mode)
+# - FIXED: Hold release uses button.press service (works with HomeKit integration)
+# - SHORTENED: Hold release log format and reduced to 3 entries (under 255 chars)
+# - REMOVED: F/C conversion for Daikin target (now in Celsius mode)
+#
+# Philosophy:
+# - Ecobee ↔ Daikin cloud link provides baseline 1:1 sync
+# - HA auto-releases Ecobee holds (prevents stuck schedules)
+# - Fan manager: Run LOW fan whenever possible (efficiency/quiet/long outdoor runs)
+# - ROC tracking: Distinguish cold-start vs steady-state; bucket by ΔT for tuning
+# - Drop aggressively when heating adequately (ROC check)
+# - Escalate reluctantly (only when truly needed)
+#
+# Hardware: Daikin SkyAir via Aidoo WiFi adapter (Airzone integration)
+# Temperature Units: Daikin in Celsius mode (no conversion needed)
+# Date: 2025-11-29
+# Author: yaletownguy + GitHub Copilot (Claude Sonnet)
+###############################################################################
+
+###############################################################################
+# 1.  INPUT HELPERS
+###############################################################################
+
+input_boolean:
+  skyair_fan_manager_enabled:
+    name: "Fan Manager Enabled"
+    icon: mdi:fan
+    initial: true
+
+  skyair_automation_fan_changing:
+    name: "Automation is changing fan (internal)"
+    icon: mdi:robot
+    initial: false
+
+  skyair_manual_fan_override:
+    name: "⛔ Manual Fan Hold"
+    icon: mdi:hand-back-right
+    initial: false
+
+  skyair_roc_logic_enabled:
+    name: "Enable ROC Logic"
+    icon: mdi:chart-line
+    initial: true
+
+  skyair_diagnostic_mode:
+    name: "Diagnostic Mode"
+    icon: mdi:bug
+    initial: false
+
+  skyair_auto_release_hold:
+    name: "🔓 Auto-Release Ecobee Holds"
+    icon: mdi:lock-open
+    initial: true
+
+input_select:
+  skyair_desired_fan:
+    name: "Desired Fan Speed"
+    options:
+      - low
+      - medium
+      - high
+    initial: low
+
+input_number:
+  skyair_low_off_heat:
+    name: "LOW off ΔT (°C)"
+    initial: 0.6
+    min: 0.0
+    max: 2.0
+    step: 0.1
+    mode: slider
+    icon: mdi:fan-off
+    unit_of_measurement: "°C"
+
+  skyair_med_on_heat:
+    name: "MED on ΔT (°C)"
+    initial: 1.2
+    min: 0.5
+    max: 3.0
+    step: 0.1
+    mode: slider
+    icon: mdi:fan-speed-2
+    unit_of_measurement: "°C"
+
+  skyair_high_on_heat:
+    name: "HIGH on ΔT (°C)"
+    initial: 1.6
+    min: 1.0
+    max: 4.0
+    step: 0.1
+    mode: slider
+    icon: mdi:fan-speed-3
+    unit_of_measurement: "°C"
+
+  skyair_fan_dwell_minutes:
+    name: "Fan Dwell (minutes)"
+    initial: 45
+    min: 5
+    max: 120
+    step: 5
+    mode: slider
+    icon: mdi:timer-sand
+    unit_of_measurement: "min"
+
+  skyair_hold_release_delay_seconds:
+    name: "Hold Release Delay (seconds)"
+    initial: 180
+    min: 30
+    max: 300
+    step: 30
+    mode: slider
+    icon: mdi:timer-sand
+    unit_of_measurement: "s"
+
+  skyair_roc_safe_drop_threshold:
+    name: "Safe Drop ROC (°C/min)"
+    initial: 0.005
+    min: 0.002
+    max: 0.020
+    step: 0.001
+    mode: box
+    icon: mdi:speedometer
+    unit_of_measurement: "°C/min"
+
+  skyair_roc_safe_drop_min_dt:
+    name: "Safe Drop Min ΔT (°C)"
+    initial: 0.3
+    min: 0.1
+    max: 0.6
+    step: 0.05
+    mode: slider
+    icon: mdi:delta
+    unit_of_measurement: "°C"
+
+  skyair_roc_panic_threshold:
+    name: "ROC Panic Threshold (°C/min)"
+    initial: -0.003
+    min: -0.010
+    max: 0.0
+    step: 0.001
+    mode: box
+    icon: mdi:alert
+    unit_of_measurement: "°C/min"
+
+  skyair_roc_panic_duration:
+    name: "ROC Panic Duration (min)"
+    initial: 30
+    min: 15
+    max: 60
+    step: 5
+    mode: slider
+    icon: mdi:timer
+    unit_of_measurement: "min"
+
+  skyair_roc_panic_min_dt:
+    name: "ROC Panic Min ΔT (°C)"
+    initial: 0.8
+    min: 0.5
+    max: 1.5
+    step: 0.1
+    mode: slider
+    icon: mdi:delta
+    unit_of_measurement: "°C"
+
+  skyair_supply_temp_heating_min:
+    name: "Supply Temp Heating Min (°C)"
+    initial: 30
+    min: 25
+    max: 35
+    step: 0.5
+    mode: slider
+    icon: mdi:thermometer-alert
+    unit_of_measurement: "°C"
+
+input_text:
+  skyair_last_fan_decision:
+    name: "Last Fan Decision"
+    max: 255
+    icon: mdi:message-text
+
+  skyair_fan_change_log:
+    name: "Fan Change Log"
+    max: 255
+    icon: mdi:text-box-multiple
+
+  skyair_hold_release_log:
+    name: "Hold Release Log"
+    max: 255
+    icon: mdi:lock-open
+
+  skyair_last_bypass_reason:
+    name: "Last Bypass Reason"
+    max: 255
+    icon: mdi:information
+
+  skyair_roc_capture_history:
+    name: "ROC Capture History"
+    max: 255
+    icon: mdi:history
+
+input_datetime:
+  skyair_last_fan_change:
+    name: "Last Fan Change"
+    has_date: true
+    has_time: true
+
+  skyair_last_hold_release:
+    name: "Last Hold Release"
+    has_date: true
+    has_time: true
+
+###############################################################################
+# 2.  SENSORS
+###############################################################################
+
+sensor:
+  - platform: statistics
+    name: "SkyAir Ambient C Filtered"
+    entity_id: sensor.skyair_average_indoor_temperature
+    state_characteristic: mean
+    max_age:
+      minutes: 10
+    sampling_size: 100
+    precision: 2
+
+  - platform: derivative
+    name: "SkyAir Ambient ROC C_per_min"
+    source: sensor.skyair_ambient_c_filtered
+    unit_time: min
+    round: 4
+    time_window: "00:10:00"
+
+template:
+  # v4.0.3: ROC Capture Context Sensor
+  - sensor:
+      - name: "SkyAir ROC Capture Context"
+        unique_id: skyair_roc_capture_context
+        icon: mdi:information
+        state: >
+          {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+          {% set minutes = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+          {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+          {% set roc = states('sensor.skyair_ambient_roc_c_per_min') %}
+          {% if roc in ['unknown', 'unavailable', ''] %}
+            unavailable
+          {% elif supply < 30 %}
+            cold_start_or_defrost
+          {% elif minutes < 20 %}
+            thermal_lag
+          {% elif dt > 1.0 %}
+            high_demand
+          {% else %}
+            steady_state
+          {% endif %}
+        attributes:
+          supply_temp: "{{ states('sensor.supply_vent_in_mudroom_temperature') | float(20) | round(1) }}"
+          minutes_on_fan: "{{ states('sensor.skyair_minutes_since_last_fan_change') | int(0) }}"
+          delta_t: "{{ states('sensor.skyair_average_delta_c') | float(0) | round(2) }}"
+          current_roc: "{{ states('sensor.skyair_ambient_roc_c_per_min') }}"
+          is_valid_steady_state: >
+            {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+            {% set minutes = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+            {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+            {% set roc = states('sensor.skyair_ambient_roc_c_per_min') %}
+            {{ supply >= 30 and minutes >= 20 and dt <= 1.0 and roc not in ['unknown', 'unavailable', ''] }}
+          description: >
+            {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+            {% set minutes = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+            {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+            {% if supply < 30 %}
+              ❄️ Cold start or defrost (supply {{ supply|round(1) }}°C < 30°C)
+            {% elif minutes < 20 %}
+              ⏱️ Thermal lag (< 20 min on fan) - wait for stabilization
+            {% elif dt > 1.0 %}
+              📈 High demand (ΔT {{ dt|round(2) }}°C > 1.0°C) - not steady state
+            {% else %}
+              ✅ Steady-state (valid ROC capture conditions)
+            {% endif %}
+
+  # v4.0.3: ROC Performance sensors
+  - trigger:
+      - platform: state
+        entity_id: sensor.skyair_fan_mode
+        from: 'low'
+    sensor:
+      - name: "SkyAir ROC Performance (Low)"
+        unique_id: skyair_roc_performance_low
+        unit_of_measurement: "°C/min"
+        state_class: measurement
+        icon: mdi:fan-speed-1
+        state: "{{ states('sensor.skyair_ambient_roc_c_per_min') }}"
+        availability: "{{ states('sensor.skyair_ambient_roc_c_per_min') not in ['unknown', 'unavailable', ''] }}"
+        attributes:
+          captured_at: "{{ now().isoformat() }}"
+          fan_duration_minutes: "{{ states('sensor.skyair_minutes_since_last_fan_change') }}"
+          delta_t_at_capture: "{{ states('sensor.skyair_average_delta_c') }}"
+          supply_temp_at_capture: "{{ states('sensor.supply_vent_in_mudroom_temperature') | float(20) | round(1) }}"
+          capture_context: "{{ states('sensor.skyair_roc_capture_context') }}"
+          is_valid_steady_state: "{{ state_attr('sensor.skyair_roc_capture_context', 'is_valid_steady_state') }}"
+          outside_temp_at_capture: "{{ states('sensor.skyair_outside_temperature_fallback') | float(0) | round(1) }}"
+
+  - trigger:
+      - platform: state
+        entity_id: sensor.skyair_fan_mode
+        from: 'medium'
+    sensor:
+      - name: "SkyAir ROC Performance (Medium)"
+        unique_id: skyair_roc_performance_medium
+        unit_of_measurement: "°C/min"
+        state_class: measurement
+        icon: mdi:fan-speed-2
+        state: "{{ states('sensor.skyair_ambient_roc_c_per_min') }}"
+        availability: "{{ states('sensor.skyair_ambient_roc_c_per_min') not in ['unknown', 'unavailable', ''] }}"
+        attributes:
+          captured_at: "{{ now().isoformat() }}"
+          fan_duration_minutes: "{{ states('sensor.skyair_minutes_since_last_fan_change') }}"
+          delta_t_at_capture: "{{ states('sensor.skyair_average_delta_c') }}"
+          supply_temp_at_capture: "{{ states('sensor.supply_vent_in_mudroom_temperature') | float(20) | round(1) }}"
+          capture_context: "{{ states('sensor.skyair_roc_capture_context') }}"
+          is_valid_steady_state: "{{ state_attr('sensor.skyair_roc_capture_context', 'is_valid_steady_state') }}"
+          outside_temp_at_capture: "{{ states('sensor.skyair_outside_temperature_fallback') | float(0) | round(1) }}"
+
+  - trigger:
+      - platform: state
+        entity_id: sensor.skyair_fan_mode
+        from: 'high'
+    sensor:
+      - name: "SkyAir ROC Performance (High)"
+        unique_id: skyair_roc_performance_high
+        unit_of_measurement: "°C/min"
+        state_class: measurement
+        icon: mdi:fan-speed-3
+        state: "{{ states('sensor.skyair_ambient_roc_c_per_min') }}"
+        availability: "{{ states('sensor.skyair_ambient_roc_c_per_min') not in ['unknown', 'unavailable', ''] }}"
+        attributes:
+          captured_at: "{{ now().isoformat() }}"
+          fan_duration_minutes: "{{ states('sensor.skyair_minutes_since_last_fan_change') }}"
+          delta_t_at_capture: "{{ states('sensor.skyair_average_delta_c') }}"
+          supply_temp_at_capture: "{{ states('sensor.supply_vent_in_mudroom_temperature') | float(20) | round(1) }}"
+          capture_context: "{{ states('sensor.skyair_roc_capture_context') }}"
+          is_valid_steady_state: "{{ state_attr('sensor.skyair_roc_capture_context', 'is_valid_steady_state') }}"
+          outside_temp_at_capture: "{{ states('sensor.skyair_outside_temperature_fallback') | float(0) | round(1) }}"
+
+  # v4.0.3: Steady-State ROC Sensors
+  - sensor:
+      - name: "SkyAir Steady State ROC (Low)"
+        unique_id: skyair_steady_state_roc_low
+        unit_of_measurement: "°C/min"
+        icon: mdi:fan-speed-1
+        state: >
+          {% set roc = states('sensor.skyair_roc_performance_low') %}
+          {% set valid = state_attr('sensor.skyair_roc_performance_low', 'is_valid_steady_state') %}
+          {% if valid == true %}
+            {{ roc | float(0) }}
+          {% else %}
+            0.0
+          {% endif %}
+        availability: >
+          {% set valid = state_attr('sensor.skyair_roc_performance_low', 'is_valid_steady_state') %}
+          {{ valid == true }}
+        attributes:
+          last_valid_capture: >
+            {% set valid = state_attr('sensor.skyair_roc_performance_low', 'is_valid_steady_state') %}
+            {% if valid == true %}
+              {{ state_attr('sensor.skyair_roc_performance_low', 'captured_at') }}
+            {% else %}
+              Waiting for steady-state capture...
+            {% endif %}
+          why_invalid: >
+            {% set context = state_attr('sensor.skyair_roc_performance_low', 'capture_context') %}
+            {% if context == 'cold_start_or_defrost' %}
+              ❄️ Cold start or defrost (supply < 30°C) - ROC not representative
+            {% elif context == 'thermal_lag' %}
+              ⏱️ Thermal lag (< 20 min on fan) - wait for stabilization
+            {% elif context == 'high_demand' %}
+              📈 High demand (ΔT > 1.0°C) - not steady state
+            {% elif context == 'steady_state' %}
+              ✅ Valid steady-state capture
+            {% else %}
+              ⚠️ Sensor warming up or unavailable
+            {% endif %}
+          roc_per_hour: >
+            {% set roc = states('sensor.skyair_roc_performance_low') | float(0) %}
+            {% set valid = state_attr('sensor.skyair_roc_performance_low', 'is_valid_steady_state') %}
+            {% if valid == true %}
+              {{ (roc * 60) | round(2) }}°C/hour
+            {% else %}
+              Unknown
+            {% endif %}
+
+      - name: "SkyAir Steady State ROC (Medium)"
+        unique_id: skyair_steady_state_roc_medium
+        unit_of_measurement: "°C/min"
+        icon: mdi:fan-speed-2
+        state: >
+          {% set roc = states('sensor.skyair_roc_performance_medium') %}
+          {% set valid = state_attr('sensor.skyair_roc_performance_medium', 'is_valid_steady_state') %}
+          {% if valid == true %}
+            {{ roc | float(0) }}
+          {% else %}
+            0.0
+          {% endif %}
+        availability: >
+          {% set valid = state_attr('sensor.skyair_roc_performance_medium', 'is_valid_steady_state') %}
+          {{ valid == true }}
+        attributes:
+          last_valid_capture: >
+            {% set valid = state_attr('sensor.skyair_roc_performance_medium', 'is_valid_steady_state') %}
+            {% if valid == true %}
+              {{ state_attr('sensor.skyair_roc_performance_medium', 'captured_at') }}
+            {% else %}
+              Waiting for steady-state capture...
+            {% endif %}
+          why_invalid: >
+            {% set context = state_attr('sensor.skyair_roc_performance_medium', 'capture_context') %}
+            {% if context == 'cold_start_or_defrost' %}
+              ❄️ Cold start or defrost (supply < 30°C) - ROC not representative
+            {% elif context == 'thermal_lag' %}
+              ⏱️ Thermal lag (< 20 min on fan) - wait for stabilization
+            {% elif context == 'high_demand' %}
+              📈 High demand (ΔT > 1.0°C) - not steady state
+            {% elif context == 'steady_state' %}
+              ✅ Valid steady-state capture
+            {% else %}
+              ⚠️ Sensor warming up or unavailable
+            {% endif %}
+          roc_per_hour: >
+            {% set roc = states('sensor.skyair_roc_performance_medium') | float(0) %}
+            {% set valid = state_attr('sensor.skyair_roc_performance_medium', 'is_valid_steady_state') %}
+            {% if valid == true %}
+              {{ (roc * 60) | round(2) }}°C/hour
+            {% else %}
+              Unknown
+            {% endif %}
+
+      - name: "SkyAir Steady State ROC (High)"
+        unique_id: skyair_steady_state_roc_high
+        unit_of_measurement: "°C/min"
+        icon: mdi:fan-speed-3
+        state: >
+          {% set roc = states('sensor.skyair_roc_performance_high') %}
+          {% set valid = state_attr('sensor.skyair_roc_performance_high', 'is_valid_steady_state') %}
+          {% if valid == true %}
+            {{ roc | float(0) }}
+          {% else %}
+            0.0
+          {% endif %}
+        availability: >
+          {% set valid = state_attr('sensor.skyair_roc_performance_high', 'is_valid_steady_state') %}
+          {{ valid == true }}
+        attributes:
+          last_valid_capture: >
+            {% set valid = state_attr('sensor.skyair_roc_performance_high', 'is_valid_steady_state') %}
+            {% if valid == true %}
+              {{ state_attr('sensor.skyair_roc_performance_high', 'captured_at') }}
+            {% else %}
+              Waiting for steady-state capture...
+            {% endif %}
+          why_invalid: >
+            {% set context = state_attr('sensor.skyair_roc_performance_high', 'capture_context') %}
+            {% if context == 'cold_start_or_defrost' %}
+              ❄️ Cold start or defrost (supply < 30°C) - ROC not representative
+            {% elif context == 'thermal_lag' %}
+              ⏱️ Thermal lag (< 20 min on fan) - wait for stabilization
+            {% elif context == 'high_demand' %}
+              📈 High demand (ΔT > 1.0°C) - not steady state
+            {% elif context == 'steady_state' %}
+              ✅ Valid steady-state capture
+            {% else %}
+              ⚠️ Sensor warming up or unavailable
+            {% endif %}
+          roc_per_hour: >
+            {% set roc = states('sensor.skyair_roc_performance_high') | float(0) %}
+            {% set valid = state_attr('sensor.skyair_roc_performance_high', 'is_valid_steady_state') %}
+            {% if valid == true %}
+              {{ (roc * 60) | round(2) }}°C/hour
+            {% else %}
+              Unknown
+            {% endif %}
+
+      # v4.0.3: ROC Performance Summary
+      - name: "SkyAir ROC Performance Summary"
+        unique_id: skyair_roc_performance_summary
+        icon: mdi:chart-line-variant
+        state: >
+          {% set low_steady = states('sensor.skyair_steady_state_roc_low') %}
+          {% set med_steady = states('sensor.skyair_steady_state_roc_medium') %}
+          {% if low_steady not in ['unknown', 'unavailable'] and med_steady not in ['unknown', 'unavailable'] %}
+            Data collected
+          {% else %}
+            Collecting...
+          {% endif %}
+        attributes:
+          low_raw_roc: "{{ states('sensor.skyair_roc_performance_low') }}"
+          low_raw_context: "{{ state_attr('sensor.skyair_roc_performance_low', 'capture_context') }}"
+          low_steady_roc: "{{ states('sensor.skyair_steady_state_roc_low') }}"
+          medium_raw_roc: "{{ states('sensor.skyair_roc_performance_medium') }}"
+          medium_raw_context: "{{ state_attr('sensor.skyair_roc_performance_medium', 'capture_context') }}"
+          medium_steady_roc: "{{ states('sensor.skyair_steady_state_roc_medium') }}"
+          low_efficiency_vs_medium: >
+            {% set low = states('sensor.skyair_steady_state_roc_low') | float(0) %}
+            {% set med = states('sensor.skyair_steady_state_roc_medium') | float(0) %}
+            {% if med > 0 and low != 0 %}
+              {{ ((low / med) * 100) | round(0) }}%
+            {% else %}
+              Unknown (collecting data)
+            {% endif %}
+          dt_bucket_analysis: >
+            {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+            {% if dt <= 0.5 %}
+              Low ΔT ({{ dt|round(2) }}°C): Focus on maintaining heat; LOW fan ideal for mild loads.
+            {% elif dt <= 1.0 %}
+              Medium ΔT ({{ dt|round(2) }}°C): Balanced demand; monitor ROC for efficiency.
+            {% else %}
+              High ΔT ({{ dt|round(2) }}°C): High demand; MEDIUM/HIGH fans may be needed for ramp-up.
+            {% endif %}
+          recommendation: >
+            {% set low_raw = states('sensor.skyair_roc_performance_low') | float(0) %}
+            {% set low_steady = states('sensor.skyair_steady_state_roc_low') %}
+            {% set low_context = state_attr('sensor.skyair_roc_performance_low', 'capture_context') %}
+            {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+            {% if low_steady == 'unknown' %}
+              📊 Collecting steady-state data... Current raw LOW ROC: {{ (low_raw * 60) | round(2) }}°C/h (context: {{ low_context }})
+            {% else %}
+              {% set low_ss = low_steady | float(0) %}
+              {% if dt <= 0.5 %}
+                {% if low_ss < -0.002 %}
+                  ⚠️ Low ΔT: LOW fan losing heat ({{ (low_ss * 60) | round(2) }}°C/h). Reduce LOW usage in mild conditions.
+                {% else %}
+                  ✅ Low ΔT: LOW fan efficient ({{ (low_ss * 60) | round(2) }}°C/h). Optimal for mild climate.
+                {% endif %}
+              {% elif dt <= 1.0 %}
+                {% if low_ss >= 0 %}
+                  ✅ Medium ΔT: LOW fan maintaining ({{ (low_ss * 60) | round(2) }}°C/h). Good balance.
+                {% else %}
+                  ⚠️ Medium ΔT: LOW fan struggling ({{ (low_ss * 60) | round(2) }}°C/h). Consider MEDIUM threshold at 1.0°C.
+                {% endif %}
+              {% else %}
+                ⚠️ High ΔT: Ramp-up needed. Ensure MEDIUM/HIGH thresholds allow quick escalation.
+              {% endif %}
+            {% endif %}
+
+      # v4.0.3: Cold Start Detector
+  - binary_sensor:
+      - name: "SkyAir Cold Start"
+        unique_id: skyair_cold_start
+        device_class: running
+        icon: mdi:snowflake-alert
+        state: >
+          {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+          {% set minutes = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+          {{ supply < 30 and minutes < 15 }}
+        attributes:
+          supply_temp: "{{ states('sensor.supply_vent_in_mudroom_temperature') | float(20) | round(1) }}"
+          minutes_on_fan: "{{ states('sensor.skyair_minutes_since_last_fan_change') | int(0) }}"
+          description: >
+            {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+            {% set minutes = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+            {% if supply < 30 and minutes < 15 %}
+              ❄️ Cold start detected (supply {{ supply|round(1) }}°C, {{ minutes }} min on fan) - Negative ROC expected
+            {% else %}
+              ✅ Normal operation (supply {{ supply|round(1) }}°C, {{ minutes }} min on fan)
+            {% endif %}
+
+  # Existing sensors continue below
+  - sensor:
+      - name: "SkyAir Average Indoor Temperature"
+        unique_id: skyair_average_indoor_temperature
+        unit_of_measurement: "°C"
+        state_class: measurement
+        device_class: temperature
+        icon: mdi:thermometer
+        state: >
+          {% set vals = [
+            states('sensor.under_fireplace_temperature'),
+            states('sensor.kitchen_temperature'),
+            states('sensor.sinope_technologies_th1124zb_temperature'),
+            states('sensor.sinope_technologies_th1123zb_temperature')
+          ] | map('float', 0) | reject('eq', 0) | list %}
+          {% if vals | length >= 2 %}
+            {{ (vals | sum / (vals | length)) | round(2) }}
+          {% else %}
+            unavailable
+          {% endif %}
+        availability: >
+          {% set vals = [
+            states('sensor.under_fireplace_temperature'),
+            states('sensor.kitchen_temperature'),
+            states('sensor.sinope_technologies_th1124zb_temperature'),
+            states('sensor.sinope_technologies_th1123zb_temperature')
+          ] | map('float', 0) | reject('eq', 0) | list %}
+          {{ vals | length >= 2 }}
+        attributes:
+          sensor_count: >
+            {{ [
+              states('sensor.under_fireplace_temperature'),
+              states('sensor.kitchen_temperature'),
+              states('sensor.sinope_technologies_th1124zb_temperature'),
+              states('sensor.sinope_technologies_th1123zb_temperature')
+            ] | map('float', 0) | reject('eq', 0) | list | length }}
+          sensors_used: "Under Fireplace (Ecobee), Kitchen (Ecobee), Living Room (Sinope TH1124ZB), Dining Room (Sinope TH1123ZB)"
+          includes_ecobee: true
+          includes_daikin: false
+
+      - name: "SkyAir Outside Temperature (fallback)"
+        unique_id: skyair_outside_temperature_fallback
+        unit_of_measurement: "°C"
+        state_class: measurement
+        device_class: temperature
+        icon: mdi:thermometer
+        state: >
+          {% set temp = states('sensor.west_vancouver_temperature') %}
+          {% if temp not in ['unknown', 'unavailable', ''] %}
+            {{ temp | float(10) }}
+          {% else %}
+            10
+          {% endif %}
+
+      - name: "SkyAir Ecobee Target (°C)"
+        unique_id: skyair_ecobee_target_c
+        unit_of_measurement: "°C"
+        state_class: measurement
+        device_class: temperature
+        icon: mdi:thermostat
+        state: >
+          {{ state_attr('climate.ecobee', 'temperature') | float(20) }}
+
+      - name: "SkyAir Daikin Target (°C)"
+        unique_id: skyair_daikin_target_c
+        unit_of_measurement: "°C"
+        state_class: measurement
+        device_class: temperature
+        icon: mdi:thermostat
+        state: >
+          {{ state_attr('climate.skyair', 'temperature') | float(21) }}
+
+      - name: "SkyAir Average Delta C"
+        unique_id: skyair_average_delta_c
+        unit_of_measurement: "°C"
+        state_class: measurement
+        icon: mdi:delta
+        state: >
+          {% set target = states('sensor.skyair_daikin_target_c') | float(0) %}
+          {% set avg = states('sensor.skyair_average_indoor_temperature') | float(0) %}
+          {{ (target - avg) | round(2) }}
+
+      - name: "SkyAir Ecobee Hold Status"
+        unique_id: skyair_ecobee_hold_status
+        icon: mdi:lock
+        state: >
+          {% set preset = state_attr('climate.ecobee', 'preset_mode') %}
+          {% if preset in ['none', None, 'None'] %}
+            No Hold
+          {% else %}
+            Hold: {{ preset }}
+          {% endif %}
+        attributes:
+          preset_mode: "{{ state_attr('climate.ecobee', 'preset_mode') }}"
+          is_hold_active: >
+            {% set preset = state_attr('climate.ecobee', 'preset_mode') %}
+            {{ preset not in ['none', None, 'None'] }}
+
+      - name: "SkyAir Fan Mode"
+        unique_id: skyair_fan_mode
+        icon: mdi:fan
+        state: >
+          {{ state_attr('climate.skyair', 'fan_mode') | lower | default('low') }}
+
+      - name: "SkyAir Minutes Since Last Fan Change"
+        unique_id: skyair_minutes_since_last_fan_change
+        unit_of_measurement: "min"
+        state_class: measurement
+        icon: mdi:timer
+        state: >
+          {% set last = states('input_datetime.skyair_last_fan_change') %}
+          {% if last not in ['unknown', 'unavailable', ''] %}
+            {{ ((now().timestamp() - as_timestamp(last, 0)) / 60) | int(999) }}
+          {% else %}
+            999
+          {% endif %}
+
+      - name: "SkyAir ROC State"
+        unique_id: skyair_roc_state
+        icon: mdi:chart-line
+        state: >
+          {% set roc = states('sensor.skyair_ambient_roc_c_per_min') | default('unknown') %}
+          {% if roc in ['unknown', 'unavailable', ''] %}
+            Unknown 🤷
+          {% else %}
+            {% set roc_val = roc | float(0) %}
+            {% set panic = states('input_number.skyair_roc_panic_threshold') | float(-0.003) %}
+            {% set safe_drop = states('input_number.skyair_roc_safe_drop_threshold') | float(0.005) %}
+            {% if roc_val < panic %}
+              Losing Ground ⚠️
+            {% elif roc_val >= safe_drop %}
+              Heating Well 🔥
+            {% else %}
+              Slow Progress 🐌
+            {% endif %}
+          {% endif %}
+
+      - name: "SkyAir Automation Status"
+        unique_id: skyair_automation_status
+        icon: mdi:robot
+        state: >
+          {% set fan = is_state('input_boolean.skyair_fan_manager_enabled', 'on') %}
+          {% set hold = is_state('input_boolean.skyair_auto_release_hold', 'on') %}
+          {% set override_fan = is_state('input_boolean.skyair_manual_fan_override', 'on') %}
+          {% set mode = states('climate.skyair') %}
+          {% set ecobee_hold = state_attr('sensor.skyair_ecobee_hold_status', 'is_hold_active') %}
+          Fan:{{ 'ON' if fan else 'OFF' }} | Hold:{{ 'AUTO' if hold else 'OFF' }} | Mode:{{ mode }} | Override:{{ 'FAN' if override_fan else 'NONE' }} | EcobeeHold:{{ 'YES' if ecobee_hold else 'NO' }}
+
+      - name: "SkyAir Cloud Sync Status"
+        unique_id: skyair_cloud_sync_status
+        icon: mdi:cloud-sync
+        state: >
+          {% set eco = states('sensor.skyair_ecobee_target_c') | float(0) %}
+          {% set dai = states('sensor.skyair_daikin_target_c') | float(0) %}
+          {% set gap = (eco - dai) | abs %}
+          {% if gap < 0.6 %}
+            ✓ IN SYNC: {{ eco|round(1) }}°C ≈ {{ dai|round(1) }}°C
+          {% else %}
+            ⚠️ OUT OF SYNC: Eco={{ eco|round(1) }}°C, Dai={{ dai|round(1) }}°C (gap {{ gap|round(1) }}°C)
+          {% endif %}
+        attributes:
+          ecobee_target: "{{ states('sensor.skyair_ecobee_target_c') | float(0) | round(1) }}"
+          daikin_target: "{{ states('sensor.skyair_daikin_target_c') | float(0) | round(1) }}"
+          gap: "{{ (states('sensor.skyair_ecobee_target_c') | float(0) - states('sensor.skyair_daikin_target_c') | float(0)) | abs | round(2) }}"
+
+      - name: "SkyAir Fan Sync Status"
+        unique_id: skyair_fan_sync_status
+        icon: mdi:fan
+        state: >
+          {% set desired = states('input_select.skyair_desired_fan') %}
+          {% set current = state_attr('climate.skyair', 'fan_mode') | lower | default('low') %}
+          {% if desired == current %}
+            ✓ IN SYNC: {{ current }}
+          {% else %}
+            ⚠️ OUT OF SYNC: {{ current }} (want {{ desired }})
+          {% endif %}
+
+      - name: "SkyAir Heating State"
+        unique_id: skyair_heating_state
+        icon: mdi:fire
+        state: >
+          {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+          {% if supply >= 33 %}
+            sustained_heating
+          {% elif supply >= 28 %}
+            heating_ramp_up
+          {% elif supply >= 24 %}
+            cooling_down
+          {% else %}
+            idle
+          {% endif %}
+        attributes:
+          supply_temp: "{{ states('sensor.supply_vent_in_mudroom_temperature') | float(20) | round(1) }}"
+          description: >
+            {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+            {% if supply >= 33 %}
+              🔥 Sustained heating (supply ≥33°C)
+            {% elif supply >= 28 %}
+              ⬆️ Heating ramp-up (28-33°C)
+            {% elif supply >= 24 %}
+              ⬇️ Cooling down (24-28°C)
+            {% else %}
+              💤 Idle (supply <24°C)
+            {% endif %}
+
+      - name: "SkyAir ROC Safe to Drop"
+        unique_id: skyair_roc_safe_to_drop
+        icon: mdi:check-circle
+        state: >
+          {% set roc = states('sensor.skyair_ambient_roc_c_per_min') | default('unknown') %}
+          {% if roc in ['unknown', 'unavailable', ''] %}
+            unknown
+          {% else %}
+            {% set roc_val = roc | float(0) %}
+            {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+            {% set safe_roc = states('input_number.skyair_roc_safe_drop_threshold') | float(0.005) %}
+            {% set min_dt = states('input_number.skyair_roc_safe_drop_min_dt') | float(0.3) %}
+            {% if dt < min_dt %}
+              yes_very_close
+            {% elif roc_val >= safe_roc %}
+              yes_heating_well
+            {% else %}
+              no_too_slow
+            {% endif %}
+          {% endif %}
+        attributes:
+          roc: "{{ states('sensor.skyair_ambient_roc_c_per_min') | default('unknown') }}"
+          threshold: "{{ states('input_number.skyair_roc_safe_drop_threshold') | float(0.005) | round(4) }}"
+          dt: "{{ states('sensor.skyair_average_delta_c') | float(0) | round(2) }}"
+          description: >
+            {% set roc = states('sensor.skyair_ambient_roc_c_per_min') | default('unknown') %}
+            {% if roc in ['unknown', 'unavailable', ''] %}
+              ⚠️ ROC unavailable (waiting for sensor warmup)
+            {% else %}
+              {% set roc_val = roc | float(0) %}
+              {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+              {% set safe_roc = states('input_number.skyair_roc_safe_drop_threshold') | float(0.005) %}
+              {% set min_dt = states('input_number.skyair_roc_safe_drop_min_dt') | float(0.3) %}
+              {% if dt < min_dt %}
+                ✓ Very close (ΔT={{ dt|round(2) }} < {{ min_dt }})
+              {% elif roc_val >= safe_roc %}
+                ✓ Heating well ({{ roc_val|round(4) }} ≥ {{ safe_roc }})
+              {% else %}
+                ⚠️ Too slow ({{ roc_val|round(4) }} < {{ safe_roc }})
+              {% endif %}
+            {% endif %}
+
+      - name: "SkyAir ROC Panic Conditions"
+        unique_id: skyair_roc_panic_conditions
+        icon: mdi:alert-circle
+        state: >
+          {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+          {% set supply_min = states('input_number.skyair_supply_temp_heating_min') | float(30) %}
+          {% set roc = states('sensor.skyair_ambient_roc_c_per_min') | default('unknown') %}
+          {% set panic_threshold = states('input_number.skyair_roc_panic_threshold') | float(-0.003) %}
+          {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+          {% set panic_min_dt = states('input_number.skyair_roc_panic_min_dt') | float(0.8) %}
+          {% set minutes = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+          {% set duration = states('input_number.skyair_roc_panic_duration') | int(30) %}
+          {% set current_fan = state_attr('climate.skyair', 'fan_mode') | lower | default('low') %}
+          {% if roc in ['unknown', 'unavailable', ''] %}
+            N/A (ROC unavailable)
+          {% else %}
+            {% set roc_val = roc | float(0) %}
+            {% set conditions_met = namespace(count=0, total=5) %}
+            {% if supply >= supply_min %}{% set conditions_met.count = conditions_met.count + 1 %}{% endif %}
+            {% if roc_val < panic_threshold %}{% set conditions_met.count = conditions_met.count + 1 %}{% endif %}
+            {% if dt > panic_min_dt %}{% set conditions_met.count = conditions_met.count + 1 %}{% endif %}
+            {% if minutes >= duration %}{% set conditions_met.count = conditions_met.count + 1 %}{% endif %}
+            {% if current_fan != 'high' %}{% set conditions_met.count = conditions_met.count + 1 %}{% endif %}
+            {% if conditions_met.count == conditions_met.total %}
+              PANIC
+            {% else %}
+              {{ conditions_met.count }}/{{ conditions_met.total }}
+            {% endif %}
+          {% endif %}
+        attributes:
+          supply_ok: >
+            {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) %}
+            {% set supply_min = states('input_number.skyair_supply_temp_heating_min') | float(30) %}
+            {{ '✓' if supply >= supply_min else '✗' }} {{ supply|round(1) }} ≥ {{ supply_min }}°C
+          roc_dropping: >
+            {% set roc = states('sensor.skyair_ambient_roc_c_per_min') | default('unknown') %}
+            {% if roc in ['unknown', 'unavailable', ''] %}
+              ⚠️ ROC unavailable
+            {% else %}
+              {% set roc_val = roc | float(0) %}
+              {% set panic_threshold = states('input_number.skyair_roc_panic_threshold') | float(-0.003) %}
+              {{ '✓' if roc_val < panic_threshold else '✗' }} {{ roc_val|round(4) }} < {{ panic_threshold }}
+            {% endif %}
+          dt_high_enough: >
+            {% set dt = states('sensor.skyair_average_delta_c') | float(0) %}
+            {% set panic_min_dt = states('input_number.skyair_roc_panic_min_dt') | float(0.8) %}
+            {{ '✓' if dt > panic_min_dt else '✗' }} ΔT {{ dt|round(2) }} > {{ panic_min_dt }}
+          dwell_elapsed: >
+            {% set minutes = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+            {% set duration = states('input_number.skyair_roc_panic_duration') | int(30) %}
+            {{ '✓' if minutes >= duration else '✗' }} {{ minutes }} ≥ {{ duration }} min
+          can_escalate: >
+            {% set current_fan = state_attr('climate.skyair', 'fan_mode') | lower | default('low') %}
+            {{ '✓' if current_fan != 'high' else '✗' }} Fan: {{ current_fan }}
+
+      - name: "SkyAir System Health"
+        unique_id: skyair_system_health
+        icon: mdi:heart-pulse
+        state: >
+          {% set issues = namespace(list=[]) %}
+          {% if states('sensor.skyair_average_indoor_temperature') in ['unknown', 'unavailable', ''] %}
+            {% set issues.list = issues.list + ['Avg Temp Unavailable'] %}
+          {% endif %}
+          {% if is_state('input_boolean.skyair_roc_logic_enabled', 'on') and states('sensor.skyair_ambient_roc_c_per_min') in ['unknown', 'unavailable', ''] %}
+            {% set issues.list = issues.list + ['ROC Unavailable (warmup needed)'] %}
+          {% endif %}
+          {% if states('sensor.supply_vent_in_mudroom_temperature') in ['unknown', 'unavailable', ''] %}
+            {% set issues.list = issues.list + ['Supply Temp Unavailable'] %}
+          {% endif %}
+          {% if states('input_datetime.skyair_last_fan_change') in ['unknown', 'unavailable', ''] %}
+            {% set issues.list = issues.list + ['Fan Timestamp Missing'] %}
+          {% endif %}
+          {% if is_state('input_boolean.skyair_manual_fan_override', 'on') %}
+            {% set issues.list = issues.list + ['Manual Fan Override Active'] %}
+          {% endif %}
+          {% if states('climate.skyair') != 'heat' %}
+            {% set issues.list = issues.list + ['Not in Heat Mode'] %}
+          {% endif %}
+          {% if issues.list | length == 0 %}
+            ✅ Healthy
+          {% else %}
+            ⚠️ {{ issues.list | length }} Issue(s)
+          {% endif %}
+        attributes:
+          issues: >
+            {% set issues = namespace(list=[]) %}
+            {% if states('sensor.skyair_average_indoor_temperature') in ['unknown', 'unavailable', ''] %}
+              {% set issues.list = issues.list + ['Avg Temp Unavailable'] %}
+            {% endif %}
+            {% if is_state('input_boolean.skyair_roc_logic_enabled', 'on') and states('sensor.skyair_ambient_roc_c_per_min') in ['unknown', 'unavailable', ''] %}
+              {% set issues.list = issues.list + ['ROC Unavailable (warmup needed)'] %}
+            {% endif %}
+            {% if states('sensor.supply_vent_in_mudroom_temperature') in ['unknown', 'unavailable', ''] %}
+              {% set issues.list = issues.list + ['Supply Temp Unavailable'] %}
+            {% endif %}
+            {% if states('input_datetime.skyair_last_fan_change') in ['unknown', 'unavailable', ''] %}
+              {% set issues.list = issues.list + ['Fan Timestamp Missing'] %}
+            {% endif %}
+            {% if is_state('input_boolean.skyair_manual_fan_override', 'on') %}
+              {% set issues.list = issues.list + ['Manual Fan Override Active'] %}
+            {% endif %}
+            {% if states('climate.skyair') != 'heat' %}
+              {% set issues.list = issues.list + ['Not in Heat Mode'] %}
+            {% endif %}
+            {{ issues.list }}
+          issue_count: >
+            {% set issues = 0 %}
+            {% if states('sensor.skyair_average_indoor_temperature') in ['unknown', 'unavailable', ''] %}{% set issues = issues + 1 %}{% endif %}
+            {% if is_state('input_boolean.skyair_roc_logic_enabled', 'on') and states('sensor.skyair_ambient_roc_c_per_min') in ['unknown', 'unavailable', ''] %}{% set issues = issues + 1 %}{% endif %}
+            {% if states('sensor.supply_vent_in_mudroom_temperature') in ['unknown', 'unavailable', ''] %}{% set issues = issues + 1 %}{% endif %}
+            {% if states('input_datetime.skyair_last_fan_change') in ['unknown', 'unavailable', ''] %}{% set issues = issues + 1 %}{% endif %}
+            {% if is_state('input_boolean.skyair_manual_fan_override', 'on') %}{% set issues = issues + 1 %}{% endif %}
+            {% if states('climate.skyair') != 'heat' %}{% set issues = issues + 1 %}{% endif %}
+            {{ issues }}
+
+###############################################################################
+# 3. AUTOMATIONS
+###############################################################################
+
+automation:
+  - id: skyair_initialize_datetimes
+    alias: "SkyAir — Initialize Datetime Helpers on Startup"
+    mode: single
+    trigger:
+      - platform: homeassistant
+        event: start
+    action:
+      - delay:
+          seconds: 30
+      - service: input_datetime.set_datetime
+        target:
+          entity_id:
+            - input_datetime.skyair_last_fan_change
+            - input_datetime.skyair_last_hold_release
+        data:
+          timestamp: "{{ now().timestamp() }}"
+        continue_on_error: true
+
+  - id: skyair_stamp_fan_change
+    alias: "SkyAir — Stamp Fan Speed Change"
+    mode: restart
+    trigger:
+      - platform: state
+        entity_id: sensor.skyair_fan_mode
+    condition:
+      - condition: template
+        value_template: >
+          {{ trigger.from_state.state not in ['unknown', 'unavailable', '']
+             and trigger.to_state.state not in ['unknown', 'unavailable', '']
+             and trigger.from_state.state != trigger.to_state.state }}
+    action:
+      - service: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.skyair_last_fan_change
+        data:
+          timestamp: "{{ now().timestamp() }}"
+
+  # v4.0.3: Log ROC captures with full context
+  - id: skyair_log_roc_capture
+    alias: "SkyAir — Log ROC Capture"
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id:
+          - sensor.skyair_roc_performance_low
+          - sensor.skyair_roc_performance_medium
+          - sensor.skyair_roc_performance_high
+    condition:
+      - condition: template
+        value_template: >
+          {{ trigger.to_state.state not in ['unknown', 'unavailable', ''] }}
+    action:
+      - variables:
+          fan_speed: >
+            {% if trigger.entity_id == 'sensor.skyair_roc_performance_low' %}
+              LOW
+            {% elif trigger.entity_id == 'sensor.skyair_roc_performance_medium' %}
+              MEDIUM
+            {% else %}
+              HIGH
+            {% endif %}
+          roc_value: "{{ trigger.to_state.state }}"
+          context: "{{ state_attr(trigger.entity_id, 'capture_context') }}"
+          supply_temp: "{{ state_attr(trigger.entity_id, 'supply_temp_at_capture') }}"
+          delta_t: "{{ state_attr(trigger.entity_id, 'delta_t_at_capture') }}"
+          duration: "{{ state_attr(trigger.entity_id, 'fan_duration_minutes') }}"
+          is_valid: "{{ state_attr(trigger.entity_id, 'is_valid_steady_state') }}"
+      
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.skyair_roc_capture_history
+        data:
+          value: >
+            {% set now_str = now().strftime('%m-%d %H:%M') %}
+            {% set valid_icon = '✅' if is_valid else '⚠️' %}
+            {% set line = now_str ~ ' | ' ~ fan_speed ~ ': ' ~ (roc_value | float * 60) | round(2) ~ '°C/h | ' ~ valid_icon ~ ' ' ~ context ~ ' | Supply:' ~ supply_temp ~ '°C ΔT:' ~ delta_t ~ '°C ' ~ duration ~ 'min' %}
+            {% set prev = states('input_text.skyair_roc_capture_history') %}
+            {% set prev_clean = prev if prev not in ['unknown','unavailable',''] else '' %}
+            {% set all_lines = ([line] + (prev_clean.split('\n') if prev_clean else []))[:2] %}
+            {{ all_lines | join('\n') }}
+
+  # v4.0.3: Notify on cloud sync failure
+  - id: skyair_notify_cloud_sync_failure
+    alias: "SkyAir — Notify Cloud Sync Failure"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: sensor.skyair_cloud_sync_status
+        to: "⚠️ OUT OF SYNC*"
+        for:
+          minutes: 5
+    condition:
+      - condition: template
+        value_template: >
+          {{ state_attr('sensor.skyair_cloud_sync_status', 'gap') | float(0) > 0.1 }}
+    action:
+      - service: notify.mobile_app_pixel_8
+        data:
+          title: "⚠️ SkyAir Cloud Sync Issue"
+          message: >
+            Ecobee ↔ Daikin out of sync for 5+ minutes.
+            Gap: {{ state_attr('sensor.skyair_cloud_sync_status', 'gap') | round(1) }}°C
+            Check Ecobee app and Daikin integration.
+
+  - id: skyair_auto_release_ecobee_hold_v4_fixed
+    alias: "SkyAir — Auto-Release Ecobee Hold (Fixed)"
+    description: "Press Clear Hold button after Ecobee temperature changes"
+    mode: restart
+    trigger:
+      - platform: state
+        entity_id: sensor.skyair_ecobee_target_c
+    
+    condition:
+      - condition: state
+        entity_id: input_boolean.skyair_auto_release_hold
+        state: "on"
+      
+      - condition: template
+        value_template: >
+          {{ trigger.from_state.state not in [None, 'unknown', 'unavailable', '']
+             and trigger.to_state.state not in [None, 'unknown', 'unavailable', '']
+             and trigger.from_state.state != trigger.to_state.state }}
+    
+    action:
+      - variables:
+          delay_seconds: "{{ states('input_number.skyair_hold_release_delay_seconds') | int(150) }}"
+          old_temp: "{{ trigger.from_state.state }}"
+          new_temp: "{{ trigger.to_state.state }}"
+      
+      - delay:
+          seconds: "{{ delay_seconds }}"
+      
+      - service: button.press
+        target:
+          entity_id: button.ecobee_clear_hold
+        continue_on_error: true
+      
+      - service: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.skyair_last_hold_release
+        data:
+          timestamp: "{{ now().timestamp() }}"
+      
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.skyair_hold_release_log
+        data:
+          value: >
+            {% set now_str = now().strftime('%m-%d %H:%M') %}
+            {% set line = now_str ~ '|' ~ old_temp ~ '→' ~ new_temp %}
+            {% set prev = states('input_text.skyair_hold_release_log') %}
+            {% set prev_clean = prev if prev not in ['unknown','unavailable',''] else '' %}
+            {% set all_lines = ([line] + (prev_clean.split('\n') if prev_clean else []))[:3] %}
+            {{ all_lines | join('\n') }}
+
+  # Unchanged: Fan decision engine
+  - id: skyair_fan_decision_engine_v4
+    alias: "SkyAir — Fan Decision Engine (LOW-biased)"
+    description: "Prefers LOW fan, drops aggressively when safe, escalates only when needed"
+    mode: single
+    max_exceeded: silent
+    trigger:
+      - platform: time_pattern
+        minutes: "/10"
+    condition:
+      - condition: state
+        entity_id: input_boolean.skyair_fan_manager_enabled
+        state: "on"
+      - condition: state
+        entity_id: input_boolean.skyair_manual_fan_override
+        state: "off"
+      - condition: template
+        value_template: "{{ states('climate.skyair') == 'heat' }}"
+      - condition: template
+        value_template: "{{ states('sensor.skyair_average_indoor_temperature') not in ['unknown', 'unavailable', ''] }}"
+      - condition: template
+        value_template: >
+          {{ is_state('input_boolean.skyair_roc_logic_enabled', 'off')
+             or states('sensor.skyair_ambient_roc_c_per_min') not in ['unknown', 'unavailable', ''] }}
+    action:
+      - variables:
+          dt: "{{ states('sensor.skyair_average_delta_c') | float(0) }}"
+          roc: "{{ states('sensor.skyair_ambient_roc_c_per_min') | float(0) }}"
+          supply_temp: "{{ states('sensor.supply_vent_in_mudroom_temperature') | float(20) }}"
+          current_fan: "{{ state_attr('climate.skyair', 'fan_mode') | lower | default('low') }}"
+          minutes_on_fan: "{{ states('sensor.skyair_minutes_since_last_fan_change') | int(0) }}"
+          low_off: "{{ states('input_number.skyair_low_off_heat') | float(0.6) }}"
+          med_on: "{{ states('input_number.skyair_med_on_heat') | float(1.2) }}"
+          high_on: "{{ states('input_number.skyair_high_on_heat') | float(1.6) }}"
+          dwell: "{{ states('input_number.skyair_fan_dwell_minutes') | int(45) }}"
+          safe_drop_roc: "{{ states('input_number.skyair_roc_safe_drop_threshold') | float(0.005) }}"
+          safe_drop_min_dt: "{{ states('input_number.skyair_roc_safe_drop_min_dt') | float(0.3) }}"
+          roc_enabled: "{{ is_state('input_boolean.skyair_roc_logic_enabled', 'on') }}"
+          panic_threshold: "{{ states('input_number.skyair_roc_panic_threshold') | float(-0.003) }}"
+          panic_duration: "{{ states('input_number.skyair_roc_panic_duration') | int(30) }}"
+          panic_min_dt: "{{ states('input_number.skyair_roc_panic_min_dt') | float(0.8) }}"
+          supply_min: "{{ states('input_number.skyair_supply_temp_heating_min') | float(30) }}"
+          safe_to_drop: "{{ (dt < safe_drop_min_dt) or (roc >= safe_drop_roc and dt < low_off) }}"
+          desired_fan: >
+            {% if dt >= high_on %}
+              high
+            {% elif dt >= med_on %}
+              medium
+            {% elif safe_to_drop %}
+              low
+            {% else %}
+              {{ current_fan }}
+            {% endif %}
+          roc_override: >
+            {% if not roc_enabled %}
+              none
+            {% elif supply_temp >= supply_min and roc < panic_threshold and dt > panic_min_dt and minutes_on_fan >= panic_duration and current_fan != 'high' %}
+              {% if current_fan == 'low' %}
+                panic_medium
+              {% else %}
+                panic_high
+              {% endif %}
+            {% else %}
+              none
+            {% endif %}
+          final_fan: >
+            {% if roc_override != 'none' %}
+              {{ roc_override.replace('panic_', '') }}
+            {% else %}
+              {{ desired_fan }}
+            {% endif %}
+          reason: >
+            {% if roc_override == 'panic_medium' %}
+              🚨 PANIC: ROC {{ roc|round(4) }} < {{ panic_threshold }}, supply {{ supply_temp|round(1) }}°C → MEDIUM
+            {% elif roc_override == 'panic_high' %}
+              🚨 PANIC: ROC {{ roc|round(4) }} < {{ panic_threshold }}, supply {{ supply_temp|round(1) }}°C → HIGH
+            {% elif dt >= high_on %}
+              ✓ High demand (ΔT={{ dt|round(2) }}) → HIGH
+            {% elif dt >= med_on %}
+              ✓ Medium demand (ΔT={{ dt|round(2) }}) → MEDIUM
+            {% elif safe_to_drop %}
+              ✓ Safe to drop (ΔT={{ dt|round(2) }}, ROC={{ roc|round(4) }}) → LOW
+            {% else %}
+              ⏸️ Hold {{ current_fan|upper }} (ΔT={{ dt|round(2) }}, ROC={{ roc|round(4) }} - not safe to drop yet)
+            {% endif %}
+
+      - service: input_select.select_option
+        target:
+          entity_id: input_select.skyair_desired_fan
+        data:
+          option: "{{ final_fan }}"
+
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.skyair_last_fan_decision
+        data:
+          value: "{{ now().strftime('%m-%d %H:%M') }} | {{ reason }}"
+
+  - id: skyair_fan_action_enforcer_v4
+    alias: "SkyAir — Fan Action Enforcer"
+    description: "Writes fan changes to Daikin when dwell time elapsed"
+    mode: restart
+    max_exceeded: silent
+    trigger:
+      - platform: state
+        entity_id: input_select.skyair_desired_fan
+      - platform: time_pattern
+        minutes: "/2"
+    condition:
+      - condition: state
+        entity_id: input_boolean.skyair_fan_manager_enabled
+        state: "on"
+      - condition: state
+        entity_id: input_boolean.skyair_manual_fan_override
+        state: "off"
+      - condition: template
+        value_template: >
+          {{ states('input_select.skyair_desired_fan') != (state_attr('climate.skyair', 'fan_mode') | lower | default('low')) }}
+      - condition: template
+        value_template: >
+          {% set minutes = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+          {% set dwell = states('input_number.skyair_fan_dwell_minutes') | int(45) %}
+          {{ minutes >= dwell or is_state('input_boolean.skyair_automation_fan_changing', 'on') }}
+    action:
+      - service: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.skyair_automation_fan_changing
+      - variables:
+          new_fan: "{{ states('input_select.skyair_desired_fan') }}"
+      - service: climate.set_fan_mode
+        target:
+          entity_id: climate.skyair
+        data:
+          fan_mode: "{{ new_fan }}"
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.skyair_fan_change_log
+        data:
+          value: >
+            {% set now_str = now().strftime('%m-%d %H:%M') %}
+            {% set line = now_str ~ ' | enforcer: → ' ~ new_fan %}
+            {% set prev = states('input_text.skyair_fan_change_log') %}
+            {% set prev_clean = prev if prev not in ['unknown','unavailable',''] else '' %}
+            {% set all_lines = ([line] + (prev_clean.split('\n') if prev_clean else []))[:5] %}
+            {{ all_lines | join('\n') }}
+      - delay:
+          seconds: 5
+      - service: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.skyair_automation_fan_changing
+
+  - id: skyair_notify_stale_override_v4
+    alias: "SkyAir — Notify on Stale Manual Override"
+    mode: single
+    trigger:
+      - platform: time
+        at: "22:00:00"
+    condition:
+      - condition: state
+        entity_id: input_boolean.skyair_manual_fan_override
+        state: "on"
+        for:
+          hours: 12
+    action:
+      - service: notify.mobile_app_pixel_8
+        data:
+          title: "⚠️ SkyAir Override Active"
+          message: "Manual fan override has been active for 12+ hours. Consider disabling."
+
+###############################################################################
+# 4. SCRIPTS
+###############################################################################
+
+script:
+  skyair_reset_fan_timer:
+    alias: "🔄 Reset Fan Timer"
+    icon: mdi:timer-refresh
+    mode: single
+    sequence:
+      - service: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.skyair_last_fan_change
+        data:
+          timestamp: "{{ now().timestamp() }}"
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.skyair_fan_change_log
+        data:
+          value: >
+            {% set now_str = now().strftime('%m-%d %H:%M') %}
+            {% set line = now_str ~ ' | reset fan timer' %}
+            {% set prev = states('input_text.skyair_fan_change_log') %}
+            {% set prev_clean = prev if prev not in ['unknown','unavailable',''] else '' %}
+            {% set all_lines = ([line] + (prev_clean.split('\n') if prev_clean else []))[:5] %}
+            {{ all_lines | join('\n') }}
+
+  # v4.0.3: Force ROC capture if conditions met
+  skyair_force_roc_capture:
+    alias: "📊 Force ROC Capture"
+    icon: mdi:chart-line-variant
+    mode: single
+    sequence:
+      - condition: template
+        value_template: >
+          {{ states('sensor.skyair_roc_capture_context') == 'steady_state' }}
+      - service: input_text.set_value
+        target:
+          entity_id: input_text.skyair_roc_capture_history
+        data:
+          value: >
+            {% set now_str = now().strftime('%m-%d %H:%M') %}
+            {% set roc = states('sensor.skyair_ambient_roc_c_per_min') | float(0) %}
+            {% set context = states('sensor.skyair_roc_capture_context') %}
+            {% set supply = states('sensor.supply_vent_in_mudroom_temperature') | float(20) | round(1) %}
+            {% set dt = states('sensor.skyair_average_delta_c') | float(0) | round(2) %}
+            {% set duration = states('sensor.skyair_minutes_since_last_fan_change') | int(0) %}
+            {% set line = now_str ~ ' | FORCED: ' ~ (roc * 60) | round(2) ~ '°C/h | ✅ ' ~ context ~ ' | Supply:' ~ supply ~ '°C ΔT:' ~ dt ~ '°C ' ~ duration ~ 'min' %}
+            {% set prev = states('input_text.skyair_roc_capture_history') %}
+            {% set prev_clean = prev if prev not in ['unknown','unavailable',''] else '' %}
+            {% set all_lines = ([line] + (prev_clean.split('\n') if prev_clean else []))[:2] %}
+            {{ all_lines | join('\n') }}
